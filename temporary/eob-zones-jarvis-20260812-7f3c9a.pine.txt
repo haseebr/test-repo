@@ -1,0 +1,159 @@
+//@version=6
+indicator("EOB Zones [Jarvis]", shorttitle="EOB Zones", overlay=true, max_boxes_count=500)
+
+// Page 6/7 model: Candle 1 is opposite the intended direction.
+// Candle 2 fully engulfs Candle 1's body and displaces away.
+// Bullish zone = Candle 1 high -> open. Bearish zone = Candle 1 open -> low.
+
+showCurrent = input.bool(true, "Show current-timeframe EOBs", group="Display")
+showHigherTF = input.bool(false, "Show higher-timeframe EOBs", group="Display")
+higherTF = input.timeframe("60", "Higher timeframe", group="Display")
+maxZones = input.int(20, "Maximum displayed zones", minval=1, maxval=500, group="Display")
+showEobBlocks = input.bool(true, "Show EOB blocks", group="Display")
+showInvalidationLines = input.bool(true, "Show EOB lines", group="Display")
+extensionMode = input.string("Recent", "EOB Box Extend", options=["Recent", "Value", "Full"], group="Display")
+recentEobDays = input.int(5, "Recent EOB Days", minval=1, maxval=365, group="Display")
+extensionBars = input.int(20, "EOB Extension Bars", minval=1, maxval=500, group="Display")
+eobLineType = input.string("Dotted", "EOB Line Type", options=["Solid", "Dashed", "Dotted"], group="Display")
+requireWickBreak = input.bool(true, "Require C2 close beyond C1 high/low", group="Pattern")
+strictEngulfing = input.bool(true, "Strict EOB body engulf", group="Pattern", tooltip="When enabled, Candle 2 must open through Candle 1's body. Disable to accept displacement that closes through Candle 1's body extreme regardless of Candle 2's opening position.")
+removeInvalidated = input.bool(true, "Remove invalidated EOBs", group="Invalidation", tooltip="When disabled, zones remain visible even after the selected invalidation condition occurs.")
+invalidationMethod = input.string("Body close", "Invalidation method", options=["Zone close", "Body close", "Full wick breach"], group="Invalidation", tooltip="Body close matches the EOB methodology: remove bullish zones after a close below Candle 1's body low, and bearish zones after a close above Candle 1's body high.")
+
+currentBullColor = color.lime
+currentBearColor = color.red
+higherBullColor = color.aqua
+higherBearColor = color.orange
+
+// HTF zones belong only on charts below the selected HTF.
+// Example: 1H zones show on 1m/5m/15m/30m, but not on 1H or 4H.
+higherTFIsAboveChart = timeframe.in_seconds(higherTF) > timeframe.in_seconds(timeframe.period)
+showHigherTFOnChart = showHigherTF and higherTFIsAboveChart
+
+f_bull_eob() =>
+    strictBodyEngulf = close[1] < open[1] and close > open and open <= close[1] and close >= open[1]
+    relaxedDisplacement = close[1] < open[1] and close > open and close >= open[1]
+    (strictEngulfing ? strictBodyEngulf : relaxedDisplacement) and (not requireWickBreak or close > high[1])
+
+f_bear_eob() =>
+    strictBodyEngulf = close[1] > open[1] and close < open and open >= close[1] and close <= open[1]
+    relaxedDisplacement = close[1] > open[1] and close < open and close <= open[1]
+    (strictEngulfing ? strictBodyEngulf : relaxedDisplacement) and (not requireWickBreak or close < low[1])
+
+// Every box carries the Candle 1 levels needed to evaluate its own invalidation.
+type EobZone
+    box drawing
+    line invalidationLine
+    color zoneColor
+    bool bullish
+    float zoneBoundary
+    float bodyExtreme
+    float wickExtreme
+    bool higherTimeframe
+    int createdAt
+
+var array<EobZone> zones = array.new<EobZone>()
+
+f_invalidation_price(float zoneBoundary, float bodyExtreme, float wickExtreme) =>
+    switch invalidationMethod
+        "Zone close" => zoneBoundary
+        "Body close" => bodyExtreme
+        => wickExtreme
+
+f_drawing_extend(int createdAt, int currentTime) =>
+    recentWindowMs = recentEobDays * 24 * 60 * 60 * 1000
+    shouldExtend = extensionMode == "Full" or (extensionMode == "Recent" and currentTime - createdAt <= recentWindowMs)
+    shouldExtend ? extend.right : extend.none
+
+f_line_style() =>
+    switch eobLineType
+        "Solid" => line.style_solid
+        "Dashed" => line.style_dashed
+        => line.style_dotted
+
+// Fill only: intentionally no border/boundary around any EOB box. A line marks its active invalidation level.
+f_new_zone(int leftBar, int createdAt, float top, float bottom, color fillColor, bool bullish, float bodyExtreme, float wickExtreme, bool higherTimeframe) =>
+    rightBar = leftBar + extensionBars
+    drawingExtend = f_drawing_extend(createdAt, time_close)
+    selectedLineStyle = f_line_style()
+    drawing = box.new(left=leftBar, top=top, right=rightBar, bottom=bottom, xloc=xloc.bar_index, extend=drawingExtend, border_color=na, bgcolor=color.new(fillColor, showEobBlocks ? 82 : 100))
+    zoneBoundary = bullish ? bottom : top
+    invalidationPrice = f_invalidation_price(zoneBoundary, bodyExtreme, wickExtreme)
+    invalidationLine = line.new(x1=leftBar, y1=invalidationPrice, x2=rightBar, y2=invalidationPrice, xloc=xloc.bar_index, extend=drawingExtend, color=color.new(fillColor, showInvalidationLines ? 15 : 100), style=selectedLineStyle, width=1)
+    EobZone.new(drawing, invalidationLine, fillColor, bullish, zoneBoundary, bodyExtreme, wickExtreme, higherTimeframe, createdAt)
+
+f_sync_zone_display(EobZone zone, int currentTime) =>
+    drawingExtend = f_drawing_extend(zone.createdAt, currentTime)
+    selectedLineStyle = f_line_style()
+    box.set_bgcolor(zone.drawing, color.new(zone.zoneColor, showEobBlocks ? 82 : 100))
+    box.set_extend(zone.drawing, drawingExtend)
+    line.set_color(zone.invalidationLine, color.new(zone.zoneColor, showInvalidationLines ? 15 : 100))
+    line.set_extend(zone.invalidationLine, drawingExtend)
+    line.set_style(zone.invalidationLine, selectedLineStyle)
+
+f_keep_zone(EobZone zone) =>
+    array.push(zones, zone)
+    if array.size(zones) > maxZones
+        oldest = array.shift(zones)
+        box.delete(oldest.drawing)
+        line.delete(oldest.invalidationLine)
+
+f_is_invalid(EobZone zone, float comparisonClose, float comparisonHigh, float comparisonLow) =>
+    switch invalidationMethod
+        "Zone close" => zone.bullish ? comparisonClose < zone.zoneBoundary : comparisonClose > zone.zoneBoundary
+        "Body close" => zone.bullish ? comparisonClose < zone.bodyExtreme : comparisonClose > zone.bodyExtreme
+        => zone.bullish ? comparisonLow < zone.wickExtreme : comparisonHigh > zone.wickExtreme
+
+f_remove_invalidated(bool higherTimeframe, bool higherBarConfirmed, float comparisonClose, float comparisonHigh, float comparisonLow) =>
+    if removeInvalidated and not (higherTimeframe and not higherBarConfirmed) and array.size(zones) > 0
+        for i = array.size(zones) - 1 to 0
+            zone = array.get(zones, i)
+            if zone.higherTimeframe == higherTimeframe and f_is_invalid(zone, comparisonClose, comparisonHigh, comparisonLow)
+                box.delete(zone.drawing)
+                line.delete(zone.invalidationLine)
+                array.remove(zones, i)
+
+// Current timeframe: evaluate existing zones, then create new zones after Candle 2 closes.
+bullCurrent = barstate.isconfirmed and f_bull_eob()
+bearCurrent = barstate.isconfirmed and f_bear_eob()
+
+if barstate.isconfirmed
+    f_remove_invalidated(false, true, close, high, low)
+
+for zone in zones
+    f_sync_zone_display(zone, time_close)
+
+if showCurrent and bullCurrent
+    f_keep_zone(f_new_zone(bar_index - 1, time_close, high[1], open[1], currentBullColor, true, close[1], low[1], false))
+
+if showCurrent and bearCurrent
+    f_keep_zone(f_new_zone(bar_index - 1, time_close, open[1], low[1], currentBearColor, false, close[1], high[1], false))
+
+// Higher timeframe: detection and invalidation use only a completed selected-HTF candle.
+[htfBull, htfBear, htfBullId, htfBearId, htfC1High, htfC1Open, htfC1Low, htfC1Close, htfC2CloseTime, htfConfirmedClose, htfConfirmedHigh, htfConfirmedLow] = request.security(syminfo.tickerid, higherTF, [f_bull_eob(), f_bear_eob(), f_bull_eob() ? bar_index : na, f_bear_eob() ? bar_index : na, high[1], open[1], low[1], close[1], time_close, close, high, low], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+
+higherBarConfirmed = barstate.isconfirmed and time_close == time_close(higherTF)
+var int lastHtfBullId = na
+var int lastHtfBearId = na
+htfBullFormed = higherBarConfirmed and htfBull and not na(htfBullId) and (na(lastHtfBullId) or htfBullId != lastHtfBullId)
+htfBearFormed = higherBarConfirmed and htfBear and not na(htfBearId) and (na(lastHtfBearId) or htfBearId != lastHtfBearId)
+
+f_remove_invalidated(true, higherBarConfirmed, htfConfirmedClose, htfConfirmedHigh, htfConfirmedLow)
+
+if htfBullFormed
+    lastHtfBullId := htfBullId
+
+if htfBearFormed
+    lastHtfBearId := htfBearId
+
+if showHigherTFOnChart and htfBullFormed
+    f_keep_zone(f_new_zone(bar_index, htfC2CloseTime, htfC1High, htfC1Open, higherBullColor, true, htfC1Close, htfC1Low, true))
+
+if showHigherTFOnChart and htfBearFormed
+    f_keep_zone(f_new_zone(bar_index, htfC2CloseTime, htfC1Open, htfC1Low, higherBearColor, false, htfC1Close, htfC1High, true))
+
+// Create TradingView alerts from these four conditions as needed.
+alertcondition(bullCurrent, "Current-timeframe bullish EOB formed", "Bullish EOB formed on {{ticker}} {{interval}}")
+alertcondition(bearCurrent, "Current-timeframe bearish EOB formed", "Bearish EOB formed on {{ticker}} {{interval}}")
+alertcondition(htfBullFormed, "Higher-timeframe bullish EOB formed", "Bullish EOB formed on the selected higher timeframe for {{ticker}}")
+alertcondition(htfBearFormed, "Higher-timeframe bearish EOB formed", "Bearish EOB formed on the selected higher timeframe for {{ticker}}")
